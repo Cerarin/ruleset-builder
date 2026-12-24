@@ -13,6 +13,9 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from math import ceil
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -164,6 +167,23 @@ def parse_inline(source: dict, behavior: str) -> set[Rule]:
 
 # --------------------------------- fetch ----------------------------------
 
+def rate_limit_delay(error: HTTPError, attempt: int) -> int:
+    retry_after = error.headers.get("Retry-After", "").strip() if error.headers else ""
+    if not retry_after:
+        return 15 * 2 ** (attempt - 1)
+    if retry_after.isascii() and retry_after.isdecimal():
+        # Treat an excessively large delay as beyond the retry budget.
+        digits = retry_after.lstrip("0")
+        return int(digits or "0") if len(digits) <= 3 else 121
+    try:
+        retry_at = parsedate_to_datetime(retry_after)
+    except (ValueError, TypeError, OverflowError):
+        return 15 * 2 ** (attempt - 1)
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=UTC)
+    return max(0, ceil((retry_at - datetime.now(UTC)).total_seconds()))
+
+
 def fetch(url: str, retries: int = 3) -> bytes:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(url.encode()).hexdigest()
@@ -178,13 +198,17 @@ def fetch(url: str, retries: int = 3) -> bytes:
         except (HTTPError, URLError, TimeoutError) as exc:
             if attempt < retries:
                 sleep_time = attempt * 2
-                print(f"  ! fetch error ({exc}), retrying in {sleep_time}s... [{attempt}/{retries}]", file=sys.stderr)
-                time.sleep(sleep_time)
-            else:
-                if cache_file.exists():
-                    print(f"  ! fetch failed after retries, using cache: {url}", file=sys.stderr)
-                    return cache_file.read_bytes()
-                raise RuntimeError(f"failed to download {url}: {exc}") from exc
+                if isinstance(exc, HTTPError) and exc.code == 429:
+                    sleep_time = rate_limit_delay(exc, attempt)
+                if sleep_time <= 120:
+                    print(f"  ! fetch error for {url} ({exc}), retrying in {sleep_time}s... [{attempt}/{retries}]", file=sys.stderr)
+                    time.sleep(sleep_time)
+                    continue
+                print(f"  ! retry delay exceeds 120s for {url}; stopping retries", file=sys.stderr)
+            if cache_file.exists():
+                print(f"  ! fetch failed, using cache: {url}", file=sys.stderr)
+                return cache_file.read_bytes()
+            raise RuntimeError(f"failed to download {url}: {exc}") from exc
 
 
 def detect_type(source: dict) -> str:
